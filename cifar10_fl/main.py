@@ -9,7 +9,8 @@ from tqdm import tqdm
 from utils.supcon_loss_util import SupConLoss
 from torchvision import datasets, transforms
 import argparse
-import wandb
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from utils.general_utils import set_seed
 import kornia.augmentation as K
 
@@ -248,28 +249,76 @@ def calculate_entropy(model, loader, transform, device):
     return total_entropy / total_samples if total_samples > 0 else 0
 
 
-def federated_training(args):
-    device = torch.device(f'cuda:{args.gpu}' if torch.cuda.is_available() else 'cpu')
-
-    transform_test = transforms.Compose([
+def cifar10_eval_transform():
+    return transforms.Compose([
         transforms.ToTensor(),
         transforms.Normalize(mean=(0.4914, 0.4822, 0.4465),
                              std=(0.2470, 0.2435, 0.2616))])
 
+
+def cifar10_test_loader(data_dir, transform):
+    test_data = datasets.CIFAR10(root=data_dir, train=False, download=True, transform=transform)
+    return DataLoader(test_data, batch_size=256, shuffle=False)
+
+
+def build_global_model(backbone, pretrained, device):
+    model = ResNetWithHead(backbone, pretrained, num_classes=10).to(device)
+    model.conv1 = nn.Conv2d(3, 64, kernel_size=3, padding=1, bias=False)
+    model.backbone.maxpool = nn.Identity()
+    return model
+
+
+def save_final_checkpoint(model, args):
+    path = Path(args.checkpoint)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    checkpoint = {
+        'model_state_dict': model.state_dict(),
+        'backbone': args.backbone,
+        'method': args.method,
+        'round': args.rounds,
+        'seed': args.seed,
+    }
+    with NamedTemporaryFile(dir=path.parent, prefix=f'.{path.name}.', delete=False) as temp:
+        temp_path = Path(temp.name)
+    try:
+        torch.save(checkpoint, temp_path)
+        temp_path.replace(path)
+    finally:
+        temp_path.unlink(missing_ok=True)
+    print(f'Saved final checkpoint: {path} (seed {args.seed}, round {args.rounds})')
+
+
+def evaluate_checkpoint(args, device):
+    checkpoint = torch.load(args.checkpoint, map_location='cpu', weights_only=True)
+    model = build_global_model(checkpoint['backbone'], pretrained=False, device=device)
+    model.load_state_dict(checkpoint['model_state_dict'])
+    test_loader = cifar10_test_loader(args.data_dir, cifar10_eval_transform())
+    accuracy = evaluate(model, test_loader, device)
+    print(f"Checkpoint: {args.checkpoint} (seed {checkpoint['seed']}, round {checkpoint['round']})")
+    print(f'Test Accuracy: {accuracy:.4f} ({accuracy:.2%})')
+
+
+def federated_training(args):
+    if args.wandb:
+        import wandb
+
+        wandb.init(
+            project='CIFAR10_FL_2025',
+            config=vars(args),
+        )
+
+    device = torch.device(f'cuda:{args.gpu}' if torch.cuda.is_available() else 'cpu')
+    transform_test = cifar10_eval_transform()
     train_data = datasets.CIFAR10(root=args.data_dir, train=True, download=True,
                                   transform=transforms.Lambda(lambda x: x))
-    test_data = datasets.CIFAR10(root=args.data_dir, train=False, download=True, transform=transform_test)
+    test_loader = cifar10_test_loader(args.data_dir, transform_test)
 
     client_idx = partition_data_dirichlet(train_data.targets, args.num_users, args.alpha)
 
     client_loaders = [DataLoader(Subset(train_data, idx), batch_size=args.batch_size,
                                  shuffle=True, collate_fn=pil_collate_fn)
                       for idx in client_idx]
-    test_loader = DataLoader(test_data, batch_size=256, shuffle=False)
-
-    global_model = ResNetWithHead(args.backbone, args.pretrained, num_classes=10).to(device)
-    global_model.conv1 = torch.nn.Conv2d(3, 64, kernel_size=3, padding=1, bias=False)
-    global_model.backbone.maxpool = torch.nn.Identity()
+    global_model = build_global_model(args.backbone, args.pretrained, device)
 
     m = max(int(args.frac * args.num_users), 1)
 
@@ -327,6 +376,9 @@ def federated_training(args):
             if args.wandb:
                 wandb.log({'test_acc': accuracy, 'round': round})
 
+    if args.checkpoint:
+        save_final_checkpoint(global_model, args)
+
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
@@ -341,6 +393,10 @@ if __name__ == '__main__':
     parser.add_argument('--frac', type=float, default=0.1)
     parser.add_argument('--gpu', type=int, default=1)
     parser.add_argument('--seed', type=int, default=0)
+    parser.add_argument('--eval-only', action='store_true',
+                        help='Evaluate a trained checkpoint on the CIFAR-10 test set')
+    parser.add_argument('--checkpoint', metavar='PATH',
+                        help='Save the final training round to PATH, or load PATH in --eval-only mode')
 
     # --- MODIFIED SECTION ---
     parser.add_argument('--method', type=str, default='fedavg_supcon',
@@ -362,12 +418,18 @@ if __name__ == '__main__':
 
     args = parser.parse_args()
 
-    set_seed(args.seed)
+    if args.eval_only:
+        if not args.checkpoint:
+            parser.error('--eval-only requires --checkpoint PATH')
+        if not Path(args.checkpoint).is_file():
+            parser.error(f'checkpoint file does not exist: {args.checkpoint}')
+        device = torch.device(f'cuda:{args.gpu}' if torch.cuda.is_available() else 'cpu')
+        evaluate_checkpoint(args, device)
+        raise SystemExit(0)
 
-    if args.wandb:
-        wandb.init(
-            project='CIFAR10_FL_2025',
-            config=vars(args),
-        )
+    if args.checkpoint and args.rounds < 1:
+        parser.error('saving a checkpoint requires at least one training round')
+
+    set_seed(args.seed)
 
     federated_training(args)
